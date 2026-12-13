@@ -1,0 +1,32 @@
+# Databricks Asset Bundle do lakehouse-clima
+# Docs: https://docs.databricks.com/dev-tools/bundles/
+bundle:
+  name: lakehouse-clima
+
+include:
+  - resources/*.yml
+
+variables:
+  ano:
+    description: Ano pedido à API Open-Meteo (pasta ano=AAAA/ na landing)
+    default: "2025"
+  extrair:
+    description: "sim chama a API; nao só carrega o que já está na landing"
+    default: "sim"
+
+targets:
+  # Desenvolvimento: recursos ganham o prefixo "[dev <usuario>]" e schedules ficam pausados.
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-51e6faa7-39f3.cloud.databricks.com
+      root_path: ~/.bundle/${bundle.name}/${bundle.target}
+
+  prod:
+    mode: production
+    workspace:
+      host: https://dbc-51e6faa7-39f3.cloud.databricks.com
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    run_as:
+      user_name: ${workspace.current_user.userName}
