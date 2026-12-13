@@ -10,11 +10,11 @@ resources:
         - name: extrair
           default: ${var.extrair}
 
-      # Diário às 06:00 (Brasília). Em target dev o schedule fica pausado automaticamente.
+      # Diário às 06:00 (Brasília). Ativo em prod; em target dev (mode: development)
+      # o schedule fica pausado automaticamente.
       schedule:
         quartz_cron_expression: "0 0 6 * * ?"
         timezone_id: America/Sao_Paulo
-        pause_status: PAUSED
 
       max_concurrent_runs: 1
 
