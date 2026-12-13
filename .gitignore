@@ -1,0 +1,16 @@
+# Cache local do Databricks bundle (aula 4)
+.databricks/
+
+# Segredos: nunca no repositório
+.env
+*.env
+.databrickscfg
+
+# Python / editores
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
