@@ -13,19 +13,21 @@
 # MAGIC | **Grão** | 1 linha por (cidade, data). A resposta vem em colunas paralelas, e o `posexplode(daily.time)` dá a posição `i` de cada dia em todos os arrays |
 # MAGIC | **Tipo** | Schema explícito no `CREATE TABLE`, `COMMENT` em cada coluna, nomes em português com a unidade no nome |
 # MAGIC | **Escopo** | Decisão escrita, com contagem de linhas: todas as cidades e dias ficam; `rain_sum` e os metadados técnicos ficam só na Bronze |
-# MAGIC | **Versão** | MERGE por (cidade, data), com a condição `s.atualizado_em > t.atualizado_em`. O 2º MERGE mexe em 0 linhas |
+# MAGIC | **Versão** | MERGE por (cidade, data), com a condição `s.atualizado_em > t.atualizado_em`. A versão velha nunca sobrescreve a nova, e rodar de novo sem nada novo não faz MERGE |
 # MAGIC | **Qualidade** | Regras tiradas do dado, cada uma com contagem e ação escrita: **falha**, **remove** ou **marca** |
 # MAGIC
-# MAGIC Lê **todas** as tabelas `clima.bronze.*_raw` numa execução só e faz **um** MERGE. Assim, o Job tem uma task de Silver, e não cinco em fila (`ConcurrentAppendException`).
+# MAGIC Lê as tabelas `clima.bronze.*_raw` numa execução só e faz **um** MERGE. Assim, o Job tem uma task de Silver, e não cinco em fila (`ConcurrentAppendException`).
+# MAGIC
+# MAGIC **Incremental:** de cada cidade, só entram as linhas da Bronze com `_ingested_at` **depois** da última carga, que é o maior `atualizado_em` daquela cidade na Silver. Sem nada novo, a Silver não lê dado nenhum e não faz MERGE. Com a Silver vazia (1ª carga, ou depois de um `DROP` para reaplicar regras), lê a Bronze inteira.
 # MAGIC
 # MAGIC | Célula | O que faz |
 # MAGIC |---|---|
 # MAGIC | 1 | Parâmetros e `CREATE TABLE` com o contrato |
-# MAGIC | 2 | Grão e tipo: posexplode e tradução de cada coluna |
-# MAGIC | 3 | Data quality: regras, contagens e ações |
-# MAGIC | 4 | Uma linha por (cidade, data) e MERGE. **Rode de novo: 0 linhas mexidas** |
+# MAGIC | 2 | Só o que é novo na Bronze; grão e tipo: posexplode e tradução de cada coluna |
+# MAGIC | 3 | Data quality: regras, contagens (numa passada só) e ações |
+# MAGIC | 4 | Uma linha por (cidade, data) e MERGE. **Rode de novo: nada novo, nenhum MERGE** |
 # MAGIC | 5 | Simular uma revisão, ver o antes e o depois no Change Data Feed e desfazer |
-# MAGIC | 6 | Conferências: Silver contra Bronze e o escopo por escrito |
+# MAGIC | 6 | Conferências: a carga desta execução está na Silver, e a Silver por cidade |
 
 # COMMAND ----------
 
@@ -73,18 +75,28 @@ print(f"{SILVER}: {len(COLUNAS)} colunas · simular_revisao={SIMULAR}")
 
 # COMMAND ----------
 
-# CÉLULA 2 · grão e tipo: uma linha por dia, cada coluna com nome, tipo e unidade
+# CÉLULA 2 · só o que é novo na Bronze; grão e tipo: uma linha por dia, cada coluna com nome, tipo e unidade
 
 tabelas_bronze = sorted(
     r.tableName for r in spark.sql(f"SHOW TABLES IN {CATALOGO}.bronze LIKE '*_raw'").collect()
 )
 assert tabelas_bronze, "nenhuma tabela *_raw na Bronze: rode o bronze_ingestao antes"
 
+# Marca d'água por cidade: atualizado_em é o _ingested_at da Bronze, então o maior valor
+# na Silver diz até onde a Bronze daquela cidade já foi carregada.
+ultima_carga = {
+    r["cidade"]: r["ate"]
+    for r in spark.table(SILVER).groupBy("cidade").agg(F.max("atualizado_em").alias("ate")).collect()
+}
 
-def normalizar(tabela: str):
-    """Bronze de uma cidade → um dia por linha, já no contrato (menos dq_alertas)."""
+
+def normalizar(tabela: str, depois_de=None):
+    """Bronze de uma cidade → um dia por linha, já no contrato (menos dq_alertas).
+    Com depois_de, só as linhas ingeridas depois dessa marca."""
     cidade = tabela.removesuffix("_raw")   # a tabela saiu do parâmetro cidade
     b = spark.table(f"{CATALOGO}.bronze.{tabela}")
+    if depois_de is not None:
+        b = b.where(F.col("_ingested_at") > F.lit(depois_de))
     # posexplode: i é a posição do dia. Em colunas paralelas, daily.X[i] é o valor X do dia i.
     dias = b.selectExpr("*", "posexplode(daily.time) AS (i, dia)")
     valor = lambda campo: F.expr(f"daily.{campo}[i]").cast("double")
@@ -111,13 +123,20 @@ def normalizar(tabela: str):
     )
 
 
-eventos_brutos = reduce(lambda a, b: a.unionByName(b), [normalizar(t) for t in tabelas_bronze])
+eventos_brutos = reduce(
+    lambda a, b: a.unionByName(b),
+    [normalizar(t, ultima_carga.get(t.removesuffix("_raw"))) for t in tabelas_bronze],
+)
 
-linhas_bronze = sum(spark.table(f"{CATALOGO}.bronze.{t}").count() for t in tabelas_bronze)
-print(f"tabelas Bronze:       {', '.join(tabelas_bronze)}")
-print(f"linhas na Bronze:     {linhas_bronze:>6}  (1 linha = 1 resposta da API = 1 mês)")
-print(f"dias depois do explode: {eventos_brutos.count():>4}  (1 linha = 1 dia de 1 cidade)")
-display(eventos_brutos.orderBy(F.col("chuva_mm").desc()).limit(5))
+# Uma passada só: dias novos por cidade
+novos_por_cidade = {r["cidade"]: r["dias"] for r in eventos_brutos.groupBy("cidade")
+                    .agg(F.count("*").alias("dias")).collect()}
+print(f"{'tabela Bronze':<20}{'última carga na Silver':<28}{'dias novos':>10}")
+for t in tabelas_bronze:
+    cidade = t.removesuffix("_raw")
+    marca = ultima_carga.get(cidade)
+    print(f"{t:<20}{str(marca) if marca else '(nenhuma: lê tudo)':<28}{novos_por_cidade.get(cidade, 0):>10}")
+NADA_NOVO = not novos_por_cidade
 
 # COMMAND ----------
 
@@ -161,12 +180,15 @@ REGRAS = [
 
 viola = lambda condicao: F.coalesce(F.expr(condicao), F.lit(False))   # NULL não conta como violação
 
-relatorio = [
-    (regra, eventos_brutos.where(viola(cond)).count(), acao, porque)
-    for regra, cond, acao, porque in REGRAS
-]
-repetidas = eventos_brutos.count() - eventos_brutos.select("cidade", "data").distinct().count()
-relatorio.append(("chave_unica", repetidas, "deduplica",
+# Todas as contagens numa agregação só: uma leitura dos dados novos, e não uma por regra
+contagens = eventos_brutos.agg(
+    F.count("*").alias("_linhas"),
+    F.count_distinct("cidade", "data").alias("_chaves"),
+    *[F.count_if(viola(cond)).alias(regra) for regra, cond, _, _ in REGRAS],
+).first()
+
+relatorio = [(regra, contagens[regra], acao, porque) for regra, _, acao, porque in REGRAS]
+relatorio.append(("chave_unica", contagens["_linhas"] - contagens["_chaves"], "deduplica",
                   "O mesmo dia em dois arquivos: fica a versão mais nova (célula 4)"))
 
 display(spark.createDataFrame(
@@ -185,13 +207,14 @@ for regra, cond, acao, _ in REGRAS:
 marcas = [F.when(viola(cond), F.lit(regra)) for regra, cond, acao, _ in REGRAS if acao == "marca"]
 eventos = eventos.withColumn("dq_alertas", F.filter(F.array(*marcas), lambda x: x.isNotNull()))
 
-removidas = eventos_brutos.count() - eventos.count()
-marcadas = eventos.where(F.size("dq_alertas") > 0).count()
-print(f"Escopo: {eventos.count()} dias entram na Silver · {removidas} removidos · {marcadas} marcados")
+escopo = eventos.agg(F.count("*").alias("entram"),
+                     F.count_if(F.size("dq_alertas") > 0).alias("marcados")).first()
+print(f"Escopo: {escopo['entram']} dias entram na Silver · "
+      f"{contagens['_linhas'] - escopo['entram']} removidos · {escopo['marcados']} marcados")
 
 # COMMAND ----------
 
-# CÉLULA 4 · uma linha por (cidade, data) e MERGE  (rode de novo: 0 linhas mexidas)
+# CÉLULA 4 · uma linha por (cidade, data) e MERGE  (rode de novo: nada novo, nenhum MERGE)
 
 mais_nova = (Window.partitionBy("cidade", "data")
                    .orderBy(F.col("atualizado_em").desc(), F.col("_source_file").desc()))
@@ -200,8 +223,6 @@ origem = (eventos
           .withColumn("_ordem", F.row_number().over(mais_nova))
           .where("_ordem = 1")
           .select(*COLUNAS))   # exatamente as colunas da tabela, na ordem dela
-
-print(f"antes da deduplicação: {eventos.count()} · depois: {origem.count()}")
 
 
 def merge_silver(df):
@@ -216,7 +237,11 @@ def merge_silver(df):
     """)
 
 
-display(merge_silver(origem))
+if NADA_NOVO:
+    # Nada chegou na Bronze desde a última carga: nenhum MERGE, nenhuma versão nova na Silver
+    print("nada novo na Bronze desde a última carga: a Silver não muda")
+else:
+    display(merge_silver(origem))
 
 # COMMAND ----------
 
@@ -248,8 +273,11 @@ else:
         ORDER BY _commit_version, _change_type DESC
     """))
 
-    # 3 · o Job relê a Bronze inteira: a versão velha NÃO sobrescreve a revisão → 0 linhas
-    display(merge_silver(origem))
+    # 3 · a versão velha do mesmo dia chega de novo da Bronze: NÃO sobrescreve a revisão → 0 linhas
+    versao_velha = (normalizar(f"{CIDADE_DEMO}_raw").where(filtro)
+                    .withColumn("dq_alertas", F.array().cast("array<string>"))
+                    .select(*COLUNAS))
+    display(merge_silver(versao_velha))
     display(spark.table(SILVER).where(filtro).select("cidade", "data", "chuva_mm", "atualizado_em"))
 
     # 4 · desfazer: RESTORE cria uma versão nova com o conteúdo antigo
@@ -260,27 +288,31 @@ else:
 
 # CÉLULA 6 · conferências
 
-# 6a · Silver contra Bronze, por cidade: bate = true em todas
-dias_bronze = eventos_brutos.groupBy("cidade").agg(
-    F.countDistinct("cidade", "data").alias("dias_distintos_na_bronze"))
-dias_removidos = (eventos_brutos.join(eventos.select("cidade", "data"), ["cidade", "data"], "left_anti")
-                  .groupBy("cidade").agg(F.countDistinct("cidade", "data").alias("removidos")))
-na_silver = spark.table(SILVER).groupBy("cidade").agg(
-    F.count("*").alias("linhas_na_silver"),
-    F.countDistinct("cidade", "data").alias("chaves_distintas"),
-    F.count_if(F.size("dq_alertas") > 0).alias("com_alerta"),
-    F.min("data").alias("primeiro_dia"),
-    F.max("data").alias("ultimo_dia"),
-)
+# 6a · cada dia desta carga está na Silver, com a mesma versão ou uma mais nova (esperado: 0)
+if not NADA_NOVO:
+    t = spark.table(SILVER).select("cidade", "data", F.col("atualizado_em").alias("_versao_silver"))
+    faltando = (origem.join(t, ["cidade", "data"], "left")
+                .where(F.col("_versao_silver").isNull() | (F.col("_versao_silver") < F.col("atualizado_em")))
+                .count())
+    print(f"dias desta carga que não chegaram à Silver: {faltando}")
+    assert faltando == 0, "o MERGE não gravou todos os dias desta carga"
+
+# 6b · a Silver por cidade: uma linha por chave (bate = true). Na 1ª carga, compare com a Bronze:
+#      dias = 365 por cidade em 2025, menos os removidos da célula 3.
 display(
-    dias_bronze.join(dias_removidos, "cidade", "left").fillna(0, ["removidos"])
-    .join(na_silver, "cidade", "full")
-    .withColumn("bate", (F.col("dias_distintos_na_bronze") - F.col("removidos") == F.col("linhas_na_silver"))
-                        & (F.col("linhas_na_silver") == F.col("chaves_distintas")))
+    spark.table(SILVER).groupBy("cidade").agg(
+        F.count("*").alias("linhas_na_silver"),
+        F.count_distinct("cidade", "data").alias("chaves_distintas"),
+        F.count_if(F.size("dq_alertas") > 0).alias("com_alerta"),
+        F.min("data").alias("primeiro_dia"),
+        F.max("data").alias("ultimo_dia"),
+        F.max("atualizado_em").alias("ultima_carga"),
+    )
+    .withColumn("bate", F.col("linhas_na_silver") == F.col("chaves_distintas"))
     .orderBy("cidade")
 )
 
-# 6b · o histórico: o 2º MERGE sem nada novo não reescreve linha nenhuma
+# 6c · o histórico: uma execução sem nada novo não cria versão
 display(spark.sql(f"DESCRIBE HISTORY {SILVER}")
         .select("version", "timestamp", "operation",
                 "operationMetrics.numTargetRowsInserted", "operationMetrics.numTargetRowsUpdated"))

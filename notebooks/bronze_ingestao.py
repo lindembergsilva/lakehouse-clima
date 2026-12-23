@@ -12,12 +12,12 @@
 # MAGIC |---|---|---|
 # MAGIC | `cidade` | qual fatia da API: coordenadas, landing, checkpoint e tabela | parâmetro da **task** |
 # MAGIC | `ano` | a janela pedida à API e a pasta `ano=AAAA/` | parâmetro do **Job** |
-# MAGIC | `extrair` | `sim` chama a API, `nao` só carrega o que já está na landing | parâmetro do **Job** |
+# MAGIC | `extrair` | `sim` chama a API **só para os meses fechados que ainda não estão na landing**; `nao` não chama a API | parâmetro do **Job** |
 # MAGIC
 # MAGIC | Célula | O que faz |
 # MAGIC |---|---|
 # MAGIC | 1 | Garante a estrutura, lê os parâmetros e monta os caminhos |
-# MAGIC | 2 | Extração: 1 chamada por mês, conferida **antes** de gravar, byte a byte na landing |
+# MAGIC | 2 | Extração incremental: 1 chamada por mês que falta, conferida **antes** de gravar, byte a byte na landing |
 # MAGIC | 3 | Auto Loader: lê só arquivo novo e grava em Delta, com placar |
 # MAGIC | 4 | Conferências: dias por arquivo contra o calendário, e o histórico do Delta |
 # MAGIC
@@ -74,6 +74,14 @@ def caminho_arquivo(cidade: str, ano: int, mes: int) -> str:
     """Caminho determinístico: depende só da janela pedida, nunca da hora da execução."""
     return f"{LANDING_RAIZ}/{cidade}/ano={ano}/mes={mes:02d}.json"
 
+
+def arquivos_em(pasta: str) -> list:
+    """Arquivos de uma pasta do volume, em ordem; lista vazia se a pasta ainda não existe.
+    O volume é montado como pasta comum, então os.scandir basta (sem try/except)."""
+    if not os.path.isdir(pasta):
+        return []
+    return sorted((e for e in os.scandir(pasta) if e.is_file()), key=lambda e: e.name)
+
 # Garante a estrutura: o notebook funciona num workspace novo e como 1ª task do Job
 for comando in [
     f"CREATE CATALOG IF NOT EXISTS {CATALOGO}",
@@ -96,8 +104,17 @@ print(f"tabela:     {TABELA}")
 #   1. byte a byte: grava r.content, não um JSON reprocessado
 #   2. caminho determinístico: rodar de novo sobrescreve o mesmo arquivo
 #   3. só grava o que foi conferido: arquivo pela metade é pior que nenhum
+#   4. incremental: mês fechado que já está na landing não é pedido de novo.
+#      O arquivo só existe se passou na conferência, então ele já está completo.
+#      (Reescrever o mesmo caminho também não adiantaria: o Auto Loader não relê
+#      um arquivo que já está no checkpoint.)
 
 TENTA_DE_NOVO = {429, 500, 502, 503, 504}
+
+
+class ErroExtracao(Exception):
+    """Falha esperada da extração: HTTP sem sucesso ou resposta que não passou na conferência."""
+
 
 def chamar(params: dict, tentativas: int = 5) -> requests.Response:
     """GET com backoff exponencial (1, 2, 4, 8, 16 s) só em 429, 5xx e erro de rede.
@@ -106,18 +123,18 @@ def chamar(params: dict, tentativas: int = 5) -> requests.Response:
     for i in range(tentativas):
         try:
             r = requests.get(API, params=params, timeout=60)
-        except requests.exceptions.RequestException as e:
+        except requests.RequestException as e:   # rede: conexão, timeout, DNS
             erro = e
         else:
             if r.status_code == 200:
                 return r
             if r.status_code not in TENTA_DE_NOVO:
-                raise RuntimeError(f"HTTP {r.status_code}, sem retry: {r.text[:300]}")
-            erro = RuntimeError(f"HTTP {r.status_code}")
+                raise ErroExtracao(f"HTTP {r.status_code}, sem retry: {r.text[:300]}")
+            erro = f"HTTP {r.status_code}"
         espera = 2 ** i
         print(f"    tentativa {i + 1} falhou ({erro}); esperando {espera}s")
         time.sleep(espera)
-    raise RuntimeError(f"desisti depois de {tentativas} tentativas: {erro}")
+    raise ErroExtracao(f"desisti depois de {tentativas} tentativas: {erro}")
 
 
 def janela(ano: int, mes: int) -> tuple:
@@ -135,18 +152,21 @@ def extrair_mes(cidade: str, ano: int, mes: int) -> tuple:
         "daily": ",".join(VARIAVEIS),
         "timezone": "auto",   # dia no fuso local de cada cidade
     })
-    d = r.json()["daily"]
+    try:
+        d = r.json()["daily"]
+    except (ValueError, KeyError) as e:   # corpo não é JSON, ou JSON sem "daily"
+        raise ErroExtracao(f"resposta sem daily: {type(e).__name__}: {e}") from e
 
     # Conferências ANTES de gravar. A API não tem /count: o calendário é o contador.
     esperado = (fim - inicio).days + 1
-    recebidos = len(d["time"])
+    recebidos = len(d.get("time") or [])
     if recebidos != esperado:
-        raise ValueError(f"esperava {esperado} dias, vieram {recebidos}")
+        raise ErroExtracao(f"esperava {esperado} dias, vieram {recebidos}")
     if d["time"][0] != inicio.isoformat() or d["time"][-1] != fim.isoformat():
-        raise ValueError(f"janela errada: {d['time'][0]} a {d['time'][-1]}")
+        raise ErroExtracao(f"janela errada: {d['time'][0]} a {d['time'][-1]}")
     tortas = [v for v in VARIAVEIS if len(d.get(v) or []) != recebidos]
     if tortas:
-        raise ValueError(f"variáveis com tamanho diferente de time: {tortas}")
+        raise ErroExtracao(f"variáveis com tamanho diferente de time: {tortas}")
 
     destino = caminho_arquivo(cidade, ano, mes)
     os.makedirs(os.path.dirname(destino), exist_ok=True)   # o volume é uma pasta comum
@@ -159,43 +179,43 @@ if not EXTRAIR:
     print("extrair = nao: a API não é chamada, a Bronze usa o que já está na landing")
 else:
     hoje = date.today()
-    falhas, total = {}, 0
+    falhas, total, ja_na_landing, abertos = {}, 0, [], []
     print(f"  {'mês':<9}{'esperado':>9}{'recebidos':>11}")
     for mes in range(1, 13):
         inicio, fim = janela(ANO, mes)
         if fim >= hoje:   # mês aberto: o arquivo ficaria incompleto com nome definitivo
-            print(f"  {ANO}-{mes:02d}   mês ainda não fechou: fica para depois")
+            abertos.append(mes)
+            continue
+        if os.path.exists(caminho_arquivo(CIDADE, ANO, mes)):   # já conferido e gravado
+            ja_na_landing.append(mes)
             continue
         try:
             esperado, recebidos = extrair_mes(CIDADE, ANO, mes)
             total += recebidos
             print(f"✓ {ANO}-{mes:02d}{esperado:>9}{recebidos:>11}")
-        except Exception as e:   # um mês que falha não para os outros...
+        except ErroExtracao as e:   # um mês que falha não para os outros...
             falhas[mes] = str(e)
             print(f"✗ {ANO}-{mes:02d}   {e}")
-        time.sleep(1)            # gentileza com a API
-    print(f"  total {total:>17} dias")
-    if falhas:                   # ...mas o notebook termina vermelho
+        time.sleep(1)               # gentileza com a API
+    print(f"  baixados agora: {total} dias · já na landing: {len(ja_na_landing)} meses"
+          f" · ainda abertos: {len(abertos)} meses")
+    if falhas:                      # ...mas o notebook termina vermelho
         raise RuntimeError(f"meses com falha: {falhas}")
 
 # Conferir a landing: arquivos e tamanhos
-try:
-    arquivos = dbutils.fs.ls(f"{LANDING_CIDADE}/ano={ANO}")
+arquivos = arquivos_em(f"{LANDING_CIDADE}/ano={ANO}")
+if not arquivos:
+    print(f"\nlanding vazia para {CIDADE}/{ANO}: rode com extrair = sim")
+else:
     print(f"\n{len(arquivos)} arquivos em {LANDING_CIDADE}/ano={ANO}/")
     for a in arquivos:
-        print(f"  {a.name:<14}{a.size / 1024:>7.1f} KB")
-except Exception:
-    print(f"\nlanding vazia para {CIDADE}/{ANO}: rode com extrair = sim")
+        print(f"  {a.name:<14}{a.stat().st_size / 1024:>7.1f} KB")
 
 # COMMAND ----------
 
 # CÉLULA 3 · Auto Loader: landing → Bronze (rode duas vezes: a 2ª grava 0 linhas)
 
-tem_arquivo = False
-try:
-    tem_arquivo = len(dbutils.fs.ls(LANDING_CIDADE)) > 0
-except Exception:
-    pass
+tem_arquivo = os.path.isdir(LANDING_CIDADE) and any(os.scandir(LANDING_CIDADE))
 assert tem_arquivo, f"nenhum arquivo em {LANDING_CIDADE}: rode a célula 2 com extrair = sim"
 
 antes = spark.table(TABELA).count() if spark.catalog.tableExists(TABELA) else 0

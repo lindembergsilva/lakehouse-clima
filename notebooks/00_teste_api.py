@@ -105,7 +105,9 @@ for cidade in CIDADES:
         print(f"{'✓' if ok else '✗'} {cidade:<12}{r.status_code:>7}{dias:>6}{DIAS_ESPERADOS:>10}  {r.json()['timezone']}")
         if not ok:
             falhas.append(cidade)
-    except Exception as e:
+    # Só os erros esperados: rede/HTTP (RequestException), corpo que não é JSON (ValueError)
+    # e JSON sem o campo pedido (KeyError). Qualquer outro erro é bug e deve parar a célula.
+    except (requests.RequestException, ValueError, KeyError) as e:
         print(f"✗ {cidade:<12} {type(e).__name__}: {e}")
         falhas.append(cidade)
     time.sleep(1)   # gentileza com a API

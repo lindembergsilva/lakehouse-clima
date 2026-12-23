@@ -11,7 +11,7 @@ variables:
     description: Ano pedido à API Open-Meteo (pasta ano=AAAA/ na landing)
     default: "2025"
   extrair:
-    description: "sim chama a API; nao só carrega o que já está na landing"
+    description: "sim chama a API só para os meses fechados que faltam na landing; nao não chama a API"
     default: "sim"
 
 # O host do workspace não fica aqui (repositório público): vem do perfil da CLI
